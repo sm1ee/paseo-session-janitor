@@ -59,7 +59,7 @@ session-janitor 0.1.2+ reads the paired session-recovery plugin's local protecti
 
 Settings are shared by clients connected to the same host. Session metadata, protection choices, postponements, observations, and cleanup receipts stay under that daemon's `plugin-data/paseo-session-janitor/` directory with owner-only file permissions. No prompts or conversation bodies are read by the plugin. It sends no data to an external service.
 
-Paseo's local credential is read only to authenticate to the plugin's own daemon. It is not copied into settings or logs. The plugin accepts only a local socket or loopback listener and checks the daemon identity. A worker lock prevents two installations from cleaning the same daemon at once.
+On Paseo 0.22 and later, the plugin connects through the daemon's private local owner socket, including after upgrades under an older supervisor. On older versions, it reads the local credential only to authenticate to its own daemon. The plugin checks the daemon identity and accepts credentials only for a local socket or loopback listener. A worker lock prevents two installations from cleaning the same daemon at once.
 
 Permanent deletion and background startup currently use the version-pinned `@getpaseo/client` adapter because Paseo's public plugin SDK does not expose those operations. Stable Paseo 0.11.4 or later is accepted when the required daemon capabilities are present. Prereleases, malformed versions, and missing capabilities pause cleanup.
 

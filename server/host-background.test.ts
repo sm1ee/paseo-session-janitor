@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm, writeFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { DaemonClient, type DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
 import type { PaseoAgent } from "@getpaseo/client";
 import { openLocalHost, type JanitorHost } from "./host";
 import { isBusy } from "../shared/model";
@@ -65,5 +65,88 @@ describe("background workspace inventory", () => {
     await expect(openLocalHost(home, process.pid)).rejects.toThrow(/not supported/);
     expect(DaemonClient.prototype.fetchAgentHistory).not.toHaveBeenCalled();
     await expect(access(join(home, "plugin-data", "paseo-session-janitor", "worker.lock"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+describe("local daemon authentication", () => {
+  let config: DaemonClientConfig;
+  let lock: { pid: number; serverId: string; listen: string; startedAt: string; ownerEndpoint?: string };
+
+  beforeEach(async () => {
+    lock = { pid: process.pid, serverId: "scope-test", listen: "127.0.0.1:6767", startedAt: new Date().toISOString() };
+    vi.mocked(DaemonClient.prototype.connect).mockImplementation(async function (this: DaemonClient) {
+      config = (this as unknown as { config: DaemonClientConfig }).config;
+      await config.localCredential?.();
+    });
+  });
+
+  async function publishLock() {
+    await writeFile(join(home, "paseo.pid"), JSON.stringify(lock));
+  }
+
+  async function publishWorker(overrides: Record<string, unknown> = {}) {
+    lock.pid = process.ppid;
+    await publishLock();
+    await writeFile(join(home, "worker-owner-endpoint.json"), JSON.stringify({
+      pid: process.pid, supervisorPid: lock.pid, serverId: lock.serverId,
+      ownerEndpoint: "/tmp/paseo-owner.sock", startedAt: new Date().toISOString(), ...overrides,
+    }));
+  }
+
+  it.each(["/tmp/paseo-owner.sock", "\\\\.\\pipe\\paseo-owner"])("uses the owner socket %s without a local credential", async (ownerEndpoint) => {
+    version = "0.22.2";
+    lock.ownerEndpoint = ownerEndpoint;
+    lock.listen = "192.0.2.1:6767";
+    await publishLock();
+    host = await openLocalHost(home, process.pid);
+    expect(config.url).toBe("ws://localhost/ws");
+    expect(config.localCredential).toBeUndefined();
+    expect(config.capabilities).toMatchObject({ background_agents: true });
+    expect((await host.list()).agents).toHaveLength(3);
+  });
+
+  it.each(["127.0.0.1:6767", "unix://relative.sock"])("rejects an invalid owner endpoint %s before connecting", async (ownerEndpoint) => {
+    lock.ownerEndpoint = ownerEndpoint;
+    await publishLock();
+    await expect(openLocalHost(home, process.pid)).rejects.toThrow(/local socket/);
+    expect(DaemonClient.prototype.connect).not.toHaveBeenCalled();
+  });
+
+  it("uses the legacy credential on older daemons", async () => {
+    const credential = "a".repeat(43);
+    await publishLock();
+    await writeFile(join(home, "local-credential"), credential);
+    host = await openLocalHost(home, process.pid);
+    expect(config.url).toBe("ws://127.0.0.1:6767/ws");
+    expect(await config.localCredential?.()).toBe(credential);
+  });
+
+  it("accepts the current worker's owner endpoint under an older supervisor", async () => {
+    version = "0.22.2";
+    await publishWorker();
+    host = await openLocalHost(home, process.pid);
+    expect(config.url).toBe("ws://localhost/ws");
+    expect(config.localCredential).toBeUndefined();
+    expect((await host.list()).agents).toHaveLength(3);
+    await publishWorker({ ownerEndpoint: "/tmp/replacement.sock" });
+    await expect(host.list()).rejects.toThrow(/daemon changed/);
+  });
+
+  it.each([{ pid: 1 }, { supervisorPid: 1 }, { serverId: "other" }, { startedAt: "2000-01-01T00:00:00Z" }])("ignores a stale worker record: %j", async (overrides) => {
+    await publishWorker(overrides);
+    await writeFile(join(home, "local-credential"), "a".repeat(43));
+    host = await openLocalHost(home, process.pid);
+    expect(config.url).toBe("ws://127.0.0.1:6767/ws");
+    expect(config.localCredential).toBeDefined();
+  });
+
+  it("stops cleanup when the owner endpoint changes", async () => {
+    lock.ownerEndpoint = "/tmp/paseo-owner.sock";
+    await publishLock();
+    host = await openLocalHost(home, process.pid);
+    lock.ownerEndpoint = "/tmp/replacement.sock";
+    await publishLock();
+    await expect(host.list()).rejects.toThrow(/daemon changed/);
+    expect(DaemonClient.prototype.fetchAgentHistory).not.toHaveBeenCalled();
   });
 });
