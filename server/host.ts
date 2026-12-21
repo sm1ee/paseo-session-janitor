@@ -3,7 +3,7 @@ import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, uptime } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -57,7 +57,39 @@ export async function collectPages<T>(first: { entries: T[]; pageInfo: { hasMore
   return entries;
 }
 
-const lockSchema = z.object({ pid: z.number().int().positive(), serverId: z.string().min(1), listen: z.string().min(1) });
+const lockSchema = z.object({
+  pid: z.number().int().positive(), serverId: z.string().min(1), listen: z.string().min(1),
+  startedAt: z.string().optional(), ownerEndpoint: z.string().min(1).optional(),
+});
+const workerEndpointSchema = z.object({
+  pid: z.number().int().positive(), supervisorPid: z.number().int().positive(),
+  serverId: z.string().min(1), ownerEndpoint: z.string().min(1),
+  startedAt: z.string(), bootId: z.string().optional(),
+});
+
+async function readDaemonLock(home: string, parentPid: number): Promise<z.output<typeof lockSchema>> {
+  const lock = lockSchema.parse(JSON.parse(await readFile(join(home, "paseo.pid"), "utf8")));
+  if (lock.ownerEndpoint) return lock;
+
+  // v0.22 workers publish this record when an older supervisor omits ownerEndpoint.
+  // The plugin runs directly under that worker, so verify its PID as well as the supervisor and server ID.
+  try {
+    const worker = workerEndpointSchema.parse(JSON.parse(await readFile(join(home, "worker-owner-endpoint.json"), "utf8")));
+    if (worker.pid !== parentPid || worker.supervisorPid !== lock.pid || worker.serverId !== lock.serverId) return lock;
+    const startedAt = Date.parse(worker.startedAt);
+    const supervisorStartedAt = Date.parse(lock.startedAt ?? "");
+    if (!Number.isFinite(startedAt) || !Number.isFinite(supervisorStartedAt) || startedAt < supervisorStartedAt) return lock;
+    const bootId = (await readFile("/proc/sys/kernel/random/boot_id", "utf8").catch(() => "")).trim();
+    const currentBoot = worker.bootId && bootId
+      ? worker.bootId === bootId
+      : startedAt >= Date.now() - uptime() * 1000 - 5_000;
+    if (!currentBoot) return lock;
+    process.kill(worker.pid, 0);
+    return { ...lock, ownerEndpoint: worker.ownerEndpoint };
+  } catch {
+    return lock;
+  }
+}
 const run = promisify(execFile);
 async function parentOf(pid: number): Promise<number> {
   const { stdout } = process.platform === "win32"
@@ -114,27 +146,34 @@ async function acquireLease(directory: string): Promise<() => Promise<void>> {
 export async function openLocalHost(configuredHome: string, parentPid = process.ppid): Promise<JanitorHost> {
   const home = resolveHome(configuredHome);
   let lock: z.output<typeof lockSchema>;
-  try { lock = lockSchema.parse(JSON.parse(await readFile(join(home, "paseo.pid"), "utf8"))); }
+  try { lock = await readDaemonLock(home, parentPid); }
   catch { throw new Error("Cannot find this daemon. Check Paseo home in session-janitor settings."); }
   if (!await belongsToDaemon(parentPid, lock.pid)) throw new Error("This Paseo home belongs to another daemon. Cleanup is paused.");
-  const endpoint = localEndpoint(lock.listen);
+  const endpoint = localEndpoint(lock.ownerEndpoint ?? lock.listen);
+  if (lock.ownerEndpoint && !endpoint.socketPath?.startsWith("/") && !endpoint.socketPath?.startsWith("\\\\.\\pipe\\")) {
+    throw new Error("The daemon owner endpoint must be a local socket.");
+  }
   // Keep the original data location so the rename preserves protections and receipts.
   const directory = join(home, "plugin-data", "paseo-session-janitor");
   const release = await acquireLease(directory);
   const readIdentity = async () => {
-    const current = lockSchema.parse(JSON.parse(await readFile(join(home, "paseo.pid"), "utf8")));
-    if (current.pid !== lock.pid || current.serverId !== lock.serverId || current.listen !== lock.listen) throw new Error("The daemon changed. Reconnect before cleaning up.");
+    const current = await readDaemonLock(home, parentPid);
+    if (current.pid !== lock.pid || current.serverId !== lock.serverId || current.listen !== lock.listen || current.startedAt !== lock.startedAt || current.ownerEndpoint !== lock.ownerEndpoint) throw new Error("The daemon changed. Reconnect before cleaning up.");
   };
+  // The directory adapter can consume background agents just like other agents.
+  // Request their inclusion on newer daemons even with the pinned older client.
+  const capabilities = { hello_rejection: true, background_agents: true };
   const driver = new DaemonClient({
     url: endpoint.url, clientId: `session-janitor-${randomUUID()}`, clientType: "cli", appVersion: "0.12.0",
+    capabilities,
     connectTimeoutMs: 10_000, reconnect: { enabled: false },
     logger: { debug() {}, info() {}, warn() {}, error() {} },
-    localCredential: async () => {
+    ...(!lock.ownerEndpoint ? { localCredential: async () => {
       await readIdentity();
       const credential = (await readFile(join(home, "local-credential"), "utf8")).trim();
       if (!/^[A-Za-z0-9_-]{43}$/.test(credential)) throw new Error("The local daemon credential is unavailable.");
       return credential;
-    },
+    } } : {}),
     webSocketFactory: localWebSocketFactory(endpoint.socketPath),
   });
   let closed = false;
@@ -148,6 +187,7 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
     if (closed || driver.getConnectionState().status !== "connected" || driver.getLastServerInfoMessage()?.serverId !== lock.serverId) throw new Error("The local daemon is disconnected. Cleanup is paused.");
   };
   try {
+    await readIdentity();
     await driver.connect();
     await assertIdentity();
     const compatibilityError = daemonCompatibilityError(driver.getLastServerInfoMessage()?.version, driver.supportsBackgroundWorkspaces());
