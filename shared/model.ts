@@ -9,9 +9,15 @@ export interface Agent {
   attentionReason: string | null; attentionTimestamp: string | null;
   archivedAt: string | null; activeTurn: string | null | undefined;
   pendingPermissions: number; openTab: boolean; internal: boolean; recoveryHold?: boolean;
+  claudeSessionId?: string | null; cwd?: string | null;
 }
-export interface Workspace { id: string; pinned: boolean; archiving: boolean }
-export interface Inventory { agents: Agent[]; workspaces: Workspace[] }
+export interface Workspace { id: string; projectId?: string | null; pinned: boolean; archiving: boolean }
+export interface Inventory {
+  agents: Agent[];
+  workspaces: Workspace[];
+  claudeDesktopPins?: { cwds: string[]; cliSessionIds: string[] };
+  pinnedProjectIds?: string[];
+}
 export interface Observation {
   fingerprint: string; quietSince: number; firstSeenAt: number;
   archivedAt: string | null; retentionSince: number;
@@ -92,6 +98,8 @@ export function protectionReason(agent: Agent, parents: Agent[], inventory: Inve
   if (family.some((a) => state.protectedIds.includes(a.id))) return "Protected session or parent";
   if (family.some((a) => (state.snoozed[a.id] ?? 0) > now)) return "Cleanup postponed for this session or parent";
   if (family.some((a) => a.workspaceId && state.pinnedWorkspaces.includes(a.workspaceId))) return "Pinned workspace";
+  if (inventory.pinnedProjectIds?.length && family.some((a) => a.workspaceId && inventory.workspaces.some((w) => w.id === a.workspaceId && w.projectId && inventory.pinnedProjectIds!.includes(w.projectId)))) return "Pinned project";
+  if (inventory.claudeDesktopPins?.cliSessionIds.length && family.some((a) => a.claudeSessionId && inventory.claudeDesktopPins!.cliSessionIds.includes(a.claudeSessionId))) return "Linked to a pinned Claude Desktop session";
   if (family.some((a) => inventory.workspaces.some((w) => w.id === a.workspaceId && w.archiving))) return "Workspace is being archived";
   return null;
 }

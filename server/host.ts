@@ -12,6 +12,7 @@ import { FileStore, type StateStore } from "./store";
 import { readRecoveryHolds } from "./recovery";
 import { daemonCompatibilityError } from "./compatibility";
 import { localWebSocketFactory } from "./transport";
+import { readClaudeDesktopPins, readPaseoPinnedProjectIds } from "./claude-desktop-pins";
 
 export interface JanitorHost {
   store: StateStore;
@@ -41,6 +42,8 @@ export function metadata(a: PaseoAgent): Agent {
     pendingPermissions: Array.isArray(a.pendingPermissions) ? a.pendingPermissions.length : -1,
     openTab: Object.entries(a.labels).some(([key, value]) => key.startsWith("paseo.open-agent-tab.") && String(value).toLowerCase() === "true"),
     internal: "internal" in a && a.internal === true,
+    claudeSessionId: a.labels["claude_session"]?.trim() || null,
+    cwd: "cwd" in a && typeof a.cwd === "string" ? a.cwd : null,
   };
 }
 export async function collectPages<T>(first: { entries: T[]; pageInfo: { hasMore: boolean; nextCursor: string | null } }, next: (cursor: string) => Promise<typeof first>): Promise<T[]> {
@@ -199,7 +202,8 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
           return page;
         });
         await assertIdentity();
-        return { agents: await protectRecovery(agents.map(({ agent }) => metadata(agent))), workspaces: workspaces.map((w) => ({ id: w.id, pinned: Boolean(w.pinnedAt), archiving: Boolean(w.archivingAt) })) };
+        const [claudeDesktopPins, pinnedProjectIds] = await Promise.all([readClaudeDesktopPins(), readPaseoPinnedProjectIds()]);
+        return { agents: await protectRecovery(agents.map(({ agent }) => metadata(agent))), workspaces: workspaces.map((w) => ({ id: w.id, ...("projectId" in w && typeof w.projectId === "string" ? { projectId: w.projectId } : {}), pinned: Boolean(w.pinnedAt), archiving: Boolean(w.archivingAt) })), claudeDesktopPins, pinnedProjectIds };
       },
       async fetch(id) {
         await assertIdentity();
